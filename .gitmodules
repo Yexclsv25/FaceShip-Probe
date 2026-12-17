@@ -1,0 +1,3 @@
+[submodule "app/src/main/cpp/thirdparty/bloodframe"]
+	path = app/src/main/cpp/thirdparty/bloodframe
+	url = https://github.com/ducvd89/bloodframe.git

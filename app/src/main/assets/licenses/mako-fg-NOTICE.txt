@@ -1,0 +1,6 @@
+MAKO-FG V1.24 model files in assets/mako-fg/model/ (mixture.spv, ops.spv,
+transport.spv, weights.bin) are by Eugenio Segala and licensed under
+Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0).
+Attribution: "MAKO FG by Eugenio Segala". See mako-fg-LICENSE for the license text.
+The Bloodframe runtime is an independent implementation and is not the official
+MAKO runtime. Lossless.dll is NOT bundled; the user may import their own copy.

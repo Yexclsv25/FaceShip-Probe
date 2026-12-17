@@ -1,0 +1,14 @@
+Bundled custom Vulkan driver: Turnip Gen8 V39-patched
+File: assets/drivers/Turnip_Gen8_V39_Patched.zip
+Library: libvulkan_freedreno.so
+Author/package: StevenMXZ (meta.json: "Turnip A8xx Android/Bionic", "Mesa")
+Driver version: Vulkan 1.4.367, packageVersion 34, minApi 28
+SHA-256 of zip: bd457b30f195cf93a334b5302c221b1b5cb59c79c485935decf95d560a38c8a2
+
+This driver is a Mesa/Turnip (freedreno) Android build. Mesa is distributed under
+the MIT license; Turnip components derived from the freedreno Gallium driver are
+GPL-3.0-compatible/GPL-3.0. The app as a whole is GPL-3.0 (see the root LICENSE).
+The corresponding Mesa/freedreno source is available from https://gitlab.freedesktop.org/mesa/mesa
+and the patched Android build from StevenMXZ's public Turnip release. The driver is
+loaded locally at runtime through adrenotools; selecting the system driver ignores it.
+The ZIP is redistributed unmodified.

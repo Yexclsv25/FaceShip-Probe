@@ -1,5 +1,5 @@
 #include "scene.h"
-#include "math.h"
+#include "fs_math.h"
 
 #include <cmath>
 #include <cstring>

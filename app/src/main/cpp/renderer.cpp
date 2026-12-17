@@ -3,12 +3,13 @@
 #endif
 
 #include "renderer.h"
+#include "frame_gen.h"
 #include "scene.h"
 #include "shaders_generated.h"
+#include "vk_loader.h"
 
 #include <android/log.h>
-#include <vulkan/vulkan.h>
-#include <vulkan/vulkan_android.h>
+#include <volk.h>
 
 #include <algorithm>
 #include <array>
@@ -20,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #define LOG_TAG "FaceShipProbe"
@@ -36,6 +38,8 @@
     } while (0)
 
 namespace {
+
+using Clock = std::chrono::steady_clock;
 
 constexpr int kMaxFrames = 3;
 constexpr int kMaxVertices = 4096;
@@ -103,7 +107,16 @@ private:
     void loop();
     void recordFrame(int ring, uint32_t imageIndex, bool renderNewReal,
                      int currSlot, int prevSlot, float alpha, uint32_t vertexCount);
+    void recordOffscreenOnly(int ring, int currSlot, uint32_t vertexCount);
+    void recordBlitPresent(int ring, uint32_t imageIndex, VkImage source, bool sourceExternal);
+    bool presentBlit(int& ring, VkImage source, bool sourceExternal, bool realFrame,
+                     Clock::time_point& nextPresent, double presentDt,
+                     Clock::time_point& windowStart, int& windowPresented, int& windowReal);
+    bool ensureBloodframe(int multiplier);
+    void stopBloodframe();
+    bool hasDeviceExtension(const char* name) const;
     std::string buildInfo() const;
+    void updateInfo();
     void cleanup();
 
     uint32_t findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags props) const;
@@ -120,12 +133,29 @@ private:
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+    PFN_vkGetInstanceProcAddr gipa_ = nullptr;
+    std::string driverLabel_ = "system";
+    std::string driverWarning_;
+    std::vector<std::string> availableDeviceExtensions_;
+    bool hasAhbExtension_ = false;
+    bool blitFormatOk_ = false;
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties deviceProps_{};
     VkPhysicalDeviceMemoryProperties memoryProps_{};
+    uint8_t deviceUUID_[16] = {};
+    uint8_t driverUUID_[16] = {};
     uint32_t queueFamily_ = 0;
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
+
+    FrameGenConfig config_;
+    BloodframeFg bloodframe_;
+    bool bloodframeActive_ = false;
+    bool bloodframeFailed_ = false;
+    bool fgDiagRefreshed_ = false;
+    int fgMultiplier_ = 0;
+    std::string fgStatus_ = "Starting...";
+    std::string fgDiag_;
 
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swapchainFormat_ = VK_FORMAT_UNDEFINED;
@@ -158,9 +188,28 @@ private:
 // ------------------------------------------------------------------ init A
 
 void Renderer::createInstanceAndSurface() {
+    const DriverSelection selection = state_->getDriverSelection();
+    const LoadedDriver loaded = loadVulkanDriver(selection);
+    gipa_ = loaded.gipa;
+    if (gipa_ == nullptr) {
+        throw std::runtime_error("Vulkan loader unavailable: " + loaded.error);
+    }
+    const VkResult volkResult = volkInitializeCustom(gipa_);
+    if (volkResult != VK_SUCCESS) {
+        throw std::runtime_error("volkInitializeCustom failed (" +
+                                 std::to_string(static_cast<int>(volkResult)) + ")");
+    }
+    driverLabel_ = loaded.label;
+    driverWarning_ = loaded.usingCustom ? std::string() : loaded.error;
+    if (loaded.usingCustom) {
+        LOGI("Using custom Vulkan driver: %s", driverLabel_.c_str());
+    } else if (!driverWarning_.empty()) {
+        LOGE("Custom driver unavailable, using system: %s", driverWarning_.c_str());
+    }
+
     uint32_t loaderVersion = VK_API_VERSION_1_0;
     auto enumerateVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
-        vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+        gipa_(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
     if (enumerateVersion != nullptr) {
         enumerateVersion(&loaderVersion);
     }
@@ -195,6 +244,7 @@ void Renderer::createInstanceAndSurface() {
     ci.enabledExtensionCount = 2;
     ci.ppEnabledExtensionNames = extensions;
     VK_CHECK(vkCreateInstance(&ci, nullptr, &instance_));
+    volkLoadInstance(instance_);
 
     VkAndroidSurfaceCreateInfoKHR surfaceInfo{};
     surfaceInfo.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
@@ -217,10 +267,11 @@ void Renderer::pickDevice() {
         std::vector<VkExtensionProperties> extensions(extensionCount);
         VK_CHECK(vkEnumerateDeviceExtensionProperties(candidate, nullptr, &extensionCount, extensions.data()));
         bool hasSwapchain = false;
+        std::vector<std::string> names;
         for (const VkExtensionProperties& ext : extensions) {
+            names.emplace_back(ext.extensionName);
             if (std::strcmp(ext.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
                 hasSwapchain = true;
-                break;
             }
         }
         if (!hasSwapchain) {
@@ -240,6 +291,7 @@ void Renderer::pickDevice() {
             if (present == VK_TRUE) {
                 physicalDevice_ = candidate;
                 queueFamily_ = i;
+                availableDeviceExtensions_ = std::move(names);
                 break;
             }
         }
@@ -253,10 +305,31 @@ void Renderer::pickDevice() {
     }
     vkGetPhysicalDeviceProperties(physicalDevice_, &deviceProps_);
     vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memoryProps_);
+
+    VkPhysicalDeviceIDProperties idProps{};
+    idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &idProps;
+    if (deviceProps_.apiVersion >= VK_API_VERSION_1_1 && vkGetPhysicalDeviceProperties2 != nullptr) {
+        vkGetPhysicalDeviceProperties2(physicalDevice_, &props2);
+        std::memcpy(deviceUUID_, idProps.deviceUUID, 16);
+        std::memcpy(driverUUID_, idProps.driverUUID, 16);
+    }
+
     LOGI("Picked GPU: %s (Vulkan %u.%u.%u)", deviceProps_.deviceName,
          VK_API_VERSION_MAJOR(deviceProps_.apiVersion),
          VK_API_VERSION_MINOR(deviceProps_.apiVersion),
          VK_API_VERSION_PATCH(deviceProps_.apiVersion));
+}
+
+bool Renderer::hasDeviceExtension(const char* name) const {
+    for (const std::string& ext : availableDeviceExtensions_) {
+        if (ext == name) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void Renderer::createDeviceAndQueue() {
@@ -267,22 +340,35 @@ void Renderer::createDeviceAndQueue() {
     qci.queueCount = 1;
     qci.pQueuePriorities = &priority;
 
-    const char* extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    std::vector<const char*> extensions;
+    extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    const char* optionalExtensions[] = {
+        VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+        VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
+    };
+    for (const char* name : optionalExtensions) {
+        if (hasDeviceExtension(name)) {
+            extensions.push_back(name);
+        }
+    }
+    hasAhbExtension_ = hasDeviceExtension(
+        VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+
     VkPhysicalDeviceFeatures enabledFeatures{};
-    uint32_t deviceVersion = deviceProps_.apiVersion >= VK_API_VERSION_1_1
-                                 ? VK_API_VERSION_1_1
-                                 : VK_API_VERSION_1_0;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = nullptr;
     // Setting pEnabledFeatures to non-null keeps validation happy on API 1.0/1.1 devices.
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 1;
-    dci.ppEnabledExtensionNames = extensions;
+    dci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+    dci.ppEnabledExtensionNames = extensions.data();
     dci.pEnabledFeatures = &enabledFeatures;
-    (void)deviceVersion;
     VK_CHECK(vkCreateDevice(physicalDevice_, &dci, nullptr, &device_));
+    volkLoadDevice(device_);
     vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
 }
 
@@ -356,6 +442,14 @@ void Renderer::createSwapchain() {
         }
     }
     swapchainFormat_ = chosen.format;
+    VkFormatProperties swapFormatProps{};
+    vkGetPhysicalDeviceFormatProperties(physicalDevice_, swapchainFormat_, &swapFormatProps);
+    const VkFormatFeatureFlags swapFeatures = swapFormatProps.optimalTilingFeatures;
+    const VkFormatFeatureFlags blitNeed = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                          VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                                          VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                          VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    blitFormatOk_ = (swapFeatures & blitNeed) == blitNeed;
 
     uint32_t modeCount = 0;
     VK_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice_, surface_, &modeCount, nullptr));
@@ -413,7 +507,8 @@ void Renderer::createSwapchain() {
     ci.imageColorSpace = chosen.colorSpace;
     ci.imageExtent = extent_;
     ci.imageArrayLayers = 1;
-    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    (blitFormatOk_ ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.preTransform = caps.currentTransform;
     ci.compositeAlpha = compositeAlpha;
@@ -918,7 +1013,8 @@ void Renderer::createOffscreenTargets() {
     for (int s = 0; s < 2; ++s) {
         OffscreenSlot& slot = slots_[s];
         createImageResources(extent_.width, extent_.height, swapchainFormat_,
-                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 (blitFormatOk_ ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
                              VK_IMAGE_ASPECT_COLOR_BIT, &slot.color, &slot.colorMem, &slot.colorView);
         createImageResources(extent_.width, extent_.height, motionFormat_,
                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -1114,8 +1210,6 @@ void Renderer::transitionOffscreenToReadable() {
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
-
 bool waitUntil(Clock::time_point deadline, const std::atomic<bool>& stop,
                const std::atomic<bool>& paused) {
     bool pausedDuringWait = false;
@@ -1154,6 +1248,7 @@ void Renderer::loop() {
     const double presentDt = 1.0 / refreshHz;
     const float aspect = static_cast<float>(extent_.width) / static_cast<float>(extent_.height);
 
+    config_ = state_->getFrameGenConfig();
     int mult = clampMultiplier(state_->multiplier.load());
     double realDt = presentDt * static_cast<double>(mult);
     double simTime = 0.0;
@@ -1172,6 +1267,12 @@ void Renderer::loop() {
     std::vector<fs::Vertex> vertices;
     vertices.reserve(1536);
 
+    const auto configChanged = [](const FrameGenConfig& a, const FrameGenConfig& b) {
+        return a.backend != b.backend || a.flowScale != b.flowScale ||
+               a.performance != b.performance || a.fp16 != b.fp16 ||
+               a.modelDir != b.modelDir || a.dllPath != b.dllPath;
+    };
+
     while (!state_->stop.load()) {
         if (state_->paused.load()) {
             state_->setStats(0.0f, 0.0f, 0.0f);
@@ -1187,11 +1288,106 @@ void Renderer::loop() {
             windowReal = 0;
         }
 
+        const FrameGenConfig latestConfig = state_->getFrameGenConfig();
+        if (configChanged(latestConfig, config_)) {
+            stopBloodframe();
+            bloodframeFailed_ = false;
+            config_ = latestConfig;
+            fgStatus_ = "Starting...";
+            fgDiag_.clear();
+            updateInfo();
+        }
+
         const int requested = clampMultiplier(state_->multiplier.load());
         if (requested != mult) {
             mult = requested;
             realDt = presentDt * static_cast<double>(mult);
             nextPresent = Clock::now();
+            stopBloodframe();
+            bloodframeFailed_ = false;
+            if (mult <= 1) {
+                fgStatus_ = config_.backend == kFgBackendBuiltin ? "built-in only" : "off";
+                fgDiag_.clear();
+                updateInfo();
+            } else {
+                fgStatus_ = "Starting...";
+                fgDiag_.clear();
+                updateInfo();
+            }
+        }
+
+        const bool wantBloodframe =
+            config_.backend != kFgBackendBuiltin && mult > 1 && !bloodframeFailed_;
+        if (wantBloodframe && ensureBloodframe(mult)) {
+            for (FrameSync& f : frames_) {
+                if (f.inUse) {
+                    VK_CHECK(vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX));
+                    f.inUse = false;
+                }
+            }
+            if (!waitUntil(nextPresent, state_->stop, state_->paused)) {
+                return;
+            }
+
+            fs::buildSceneFrame(static_cast<float>(simTime), static_cast<float>(prevSimTime),
+                                aspect, kFovY, ubo, vertices);
+            if (vertices.size() > static_cast<size_t>(kMaxVertices)) {
+                throw std::runtime_error("Scene exceeded vertex buffer capacity");
+            }
+            const uint32_t vertexCount = static_cast<uint32_t>(vertices.size());
+
+            FrameSync& renderSync = frames_[0];
+            std::memcpy(renderSync.uboMap, &ubo, sizeof(fs::SceneUbo));
+            std::memcpy(renderSync.vertexMap, vertices.data(), vertices.size() * sizeof(fs::Vertex));
+            recordOffscreenOnly(0, currSlot, vertexCount);
+            vkResetFences(device_, 1, &renderSync.fence);
+            VkSubmitInfo offscreenSubmit{};
+            offscreenSubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            offscreenSubmit.commandBufferCount = 1;
+            offscreenSubmit.pCommandBuffers = &renderSync.cmd;
+            VK_CHECK(vkQueueSubmit(queue_, 1, &offscreenSubmit, renderSync.fence));
+            VK_CHECK(vkWaitForFences(device_, 1, &renderSync.fence, VK_TRUE, UINT64_MAX));
+
+            std::string fgError;
+            const int generated = bloodframe_.generate(
+                slots_[currSlot].color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                extent_.width, extent_.height, fgError);
+            if (generated < 0) {
+                stopBloodframe();
+                bloodframeFailed_ = true;
+                fgStatus_ = "Built-in fallback: " + (fgError.empty() ? "generation failed" : fgError);
+                fgDiag_.clear();
+                LOGE("Bloodframe failed: %s", fgStatus_.c_str());
+                updateInfo();
+                continue;
+            }
+
+            for (int i = 0; i < generated; ++i) {
+                if (!presentBlit(ring, bloodframe_.outputImage(i), true, false, nextPresent,
+                                 presentDt, windowStart, windowPresented, windowReal)) {
+                    return;
+                }
+            }
+            if (!presentBlit(ring, slots_[currSlot].color, false, true, nextPresent, presentDt,
+                             windowStart, windowPresented, windowReal)) {
+                return;
+            }
+            fgDiag_ = bloodframe_.diagnostics();
+
+            firstTick = false;
+            prevSimTime = simTime;
+            simTime += realDt;
+            std::swap(prevSlot, currSlot);
+            continue;
+        }
+
+        if (mult <= 1 && bloodframeActive_) {
+            stopBloodframe();
+        }
+        if (config_.backend == kFgBackendBuiltin && fgStatus_ != "built-in only") {
+            fgStatus_ = "built-in only";
+            fgDiag_.clear();
+            updateInfo();
         }
 
         fs::buildSceneFrame(static_cast<float>(simTime), static_cast<float>(prevSimTime),
@@ -1404,6 +1600,296 @@ void Renderer::recordFrame(int ring, uint32_t imageIndex, bool renderNewReal,
     VK_CHECK(vkEndCommandBuffer(cmd));
 }
 
+void Renderer::recordOffscreenOnly(int ring, int currSlot, uint32_t vertexCount) {
+    FrameSync& f = frames_[ring];
+    VkCommandBuffer cmd = f.cmd;
+    VK_CHECK(vkResetCommandBuffer(cmd, 0));
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+
+    const VkViewport viewport{0.0f, 0.0f, static_cast<float>(extent_.width),
+                              static_cast<float>(extent_.height), 0.0f, 1.0f};
+    const VkRect2D scissor{{0, 0}, extent_};
+
+    OffscreenSlot& slot = slots_[currSlot];
+    VkImageMemoryBarrier barriers[2]{};
+    for (int i = 0; i < 2; ++i) {
+        barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barriers[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barriers[i].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        barriers[i].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barriers[i].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[i].image = (i == 0) ? slot.color : slot.motion;
+        barriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                         0, nullptr, 0, nullptr, 2, barriers);
+
+    VkClearValue clears[3]{};
+    clears[0].color.float32[0] = 0.012f;
+    clears[0].color.float32[1] = 0.016f;
+    clears[0].color.float32[2] = 0.040f;
+    clears[0].color.float32[3] = 1.0f;
+    clears[1].color.float32[0] = 0.0f;
+    clears[1].color.float32[1] = 0.0f;
+    clears[1].color.float32[2] = 0.0f;
+    clears[1].color.float32[3] = 0.0f;
+    clears[2].depthStencil.depth = 1.0f;
+    clears[2].depthStencil.stencil = 0;
+
+    VkRenderPassBeginInfo rp{};
+    rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rp.renderPass = offscreenPass_;
+    rp.framebuffer = slot.framebuffer;
+    rp.renderArea.offset = {0, 0};
+    rp.renderArea.extent = extent_;
+    rp.clearValueCount = 3;
+    rp.pClearValues = clears;
+    vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, bgPipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sceneLayout_,
+                            0, 1, &f.uboSet, 0, nullptr);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, objPipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sceneLayout_,
+                            0, 1, &f.uboSet, 0, nullptr);
+    const VkDeviceSize vertexOffset = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &f.vertexBuffer, &vertexOffset);
+    vkCmdDraw(cmd, vertexCount, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+
+    for (int i = 0; i < 2; ++i) {
+        barriers[i].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barriers[i].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        barriers[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                         0, nullptr, 0, nullptr, 2, barriers);
+    VK_CHECK(vkEndCommandBuffer(cmd));
+}
+
+void Renderer::recordBlitPresent(int ring, uint32_t imageIndex, VkImage source,
+                                 bool sourceExternal) {
+    FrameSync& f = frames_[ring];
+    VkCommandBuffer cmd = f.cmd;
+    VK_CHECK(vkResetCommandBuffer(cmd, 0));
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+
+    VkImage swapImage = swapImages_[imageIndex];
+    VkImageMemoryBarrier pre[2]{};
+    pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pre[0].srcAccessMask = 0;
+    pre[0].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    pre[0].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].image = swapImage;
+    pre[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pre[1].srcAccessMask = sourceExternal ? 0 : VK_ACCESS_SHADER_READ_BIT;
+    pre[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    pre[1].oldLayout = sourceExternal ? VK_IMAGE_LAYOUT_GENERAL
+                                      : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    pre[1].srcQueueFamilyIndex = sourceExternal ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED;
+    pre[1].dstQueueFamilyIndex = sourceExternal ? queueFamily_ : VK_QUEUE_FAMILY_IGNORED;
+    pre[1].image = source;
+    pre[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_DEPENDENCY_BY_REGION_BIT, 0,
+                         nullptr, 0, nullptr, 2, pre);
+
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[0] = {0, 0, 0};
+    blit.srcOffsets[1] = {static_cast<int32_t>(extent_.width),
+                          static_cast<int32_t>(extent_.height), 1};
+    blit.dstSubresource = blit.srcSubresource;
+    blit.dstOffsets[0] = {0, 0, 0};
+    blit.dstOffsets[1] = {static_cast<int32_t>(extent_.width),
+                          static_cast<int32_t>(extent_.height), 1};
+    vkCmdBlitImage(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapImage,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+
+    VkImageMemoryBarrier post[2]{};
+    post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    post[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    post[0].dstAccessMask = 0;
+    post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    post[0].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    post[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    post[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    post[0].image = swapImage;
+    post[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    post[1].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    post[1].dstAccessMask = sourceExternal ? 0 : VK_ACCESS_SHADER_READ_BIT;
+    post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    post[1].newLayout = sourceExternal ? VK_IMAGE_LAYOUT_GENERAL
+                                       : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    post[1].srcQueueFamilyIndex = sourceExternal ? queueFamily_ : VK_QUEUE_FAMILY_IGNORED;
+    post[1].dstQueueFamilyIndex = sourceExternal ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED;
+    post[1].image = source;
+    post[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_DEPENDENCY_BY_REGION_BIT, 0,
+                         nullptr, 0, nullptr, 2, post);
+    VK_CHECK(vkEndCommandBuffer(cmd));
+}
+
+bool Renderer::presentBlit(int& ring, VkImage source, bool sourceExternal, bool realFrame,
+                           Clock::time_point& nextPresent, double presentDt,
+                           Clock::time_point& windowStart, int& windowPresented,
+                           int& windowReal) {
+    if (!waitUntil(nextPresent, state_->stop, state_->paused)) {
+        return false;
+    }
+    FrameSync& f = frames_[ring];
+    if (f.inUse) {
+        VK_CHECK(vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX));
+        f.inUse = false;
+    }
+    VK_CHECK(vkResetFences(device_, 1, &f.fence));
+
+    uint32_t imageIndex = 0;
+    const VkResult acquire = vkAcquireNextImageKHR(
+        device_, swapchain_, UINT64_MAX, f.imageAvailable, VK_NULL_HANDLE, &imageIndex);
+    if (acquire == VK_ERROR_OUT_OF_DATE_KHR) {
+        throw std::runtime_error("Swapchain out of date");
+    }
+    if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) {
+        VK_CHECK(acquire);
+    }
+
+    recordBlitPresent(ring, imageIndex, source, sourceExternal);
+    const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = &f.imageAvailable;
+    submit.pWaitDstStageMask = &waitStage;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &f.cmd;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &f.renderDone;
+    VK_CHECK(vkQueueSubmit(queue_, 1, &submit, f.fence));
+    f.inUse = true;
+
+    VkPresentInfoKHR present{};
+    present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    present.waitSemaphoreCount = 1;
+    present.pWaitSemaphores = &f.renderDone;
+    present.swapchainCount = 1;
+    present.pSwapchains = &swapchain_;
+    present.pImageIndices = &imageIndex;
+    const VkResult presented = vkQueuePresentKHR(queue_, &present);
+    if (presented == VK_ERROR_OUT_OF_DATE_KHR) {
+        throw std::runtime_error("Swapchain out of date");
+    }
+    if (presented != VK_SUCCESS && presented != VK_SUBOPTIMAL_KHR) {
+        VK_CHECK(presented);
+    }
+
+    ring = (ring + 1) % kMaxFrames;
+    const Clock::time_point now = Clock::now();
+    nextPresent += std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(presentDt));
+    if (now > nextPresent + std::chrono::duration_cast<Clock::duration>(
+                                   std::chrono::duration<double>(presentDt * 3.0))) {
+        nextPresent = now;
+    }
+    ++windowPresented;
+    if (realFrame) {
+        ++windowReal;
+    }
+    const double elapsed = std::chrono::duration<double>(now - windowStart).count();
+    if (elapsed >= 0.4) {
+        const float presentedFps = static_cast<float>(windowPresented / elapsed);
+        const float realFps = static_cast<float>(windowReal / elapsed);
+        const float generatedPct = windowPresented > 0
+            ? 100.0f * static_cast<float>(windowPresented - windowReal) /
+                  static_cast<float>(windowPresented)
+            : 0.0f;
+        state_->setStats(realFps, presentedFps, generatedPct);
+        windowPresented = 0;
+        windowReal = 0;
+        windowStart = now;
+    }
+    return true;
+}
+
+bool Renderer::ensureBloodframe(int multiplier) {
+    if (bloodframeActive_ && fgMultiplier_ == multiplier) {
+        return true;
+    }
+    if (multiplier <= 1 || config_.backend == kFgBackendBuiltin) {
+        return false;
+    }
+    const auto fail = [this](const std::string& reason) {
+        bloodframeFailed_ = true;
+        bloodframeActive_ = false;
+        fgMultiplier_ = 0;
+        fgStatus_ = "Built-in fallback: " + reason;
+        fgDiag_.clear();
+        LOGE("Bloodframe disabled: %s", reason.c_str());
+        updateInfo();
+        return false;
+    };
+    if (!hasAhbExtension_ || vkGetAndroidHardwareBufferPropertiesANDROID == nullptr) {
+        return fail("driver lacks AHardwareBuffer Vulkan extension");
+    }
+    if (!blitFormatOk_) {
+        return fail("swapchain format does not support transfer blits");
+    }
+    std::string error;
+    const bool ok = bloodframe_.initialize(
+        physicalDevice_, device_, queue_, queueFamily_, deviceProps_, deviceUUID_, driverUUID_,
+        gipa_, config_.backend, multiplier, config_.flowScale, config_.performance, config_.fp16,
+        config_.modelDir, config_.dllPath, error);
+    if (!ok) {
+        return fail(error.empty() ? "bb_lsfg initialization failed" : error);
+    }
+    bloodframeActive_ = true;
+    fgMultiplier_ = multiplier;
+    fgDiagRefreshed_ = false;
+    fgStatus_ = bloodframe_.backendName() + " active (Bloodframe)";
+    fgDiag_ = bloodframe_.diagnostics();
+    LOGI("Frame generation: %s", fgStatus_.c_str());
+    updateInfo();
+    return true;
+}
+
+void Renderer::stopBloodframe() {
+    if (bloodframeActive_ || fgMultiplier_ != 0) {
+        bloodframe_.shutdown();
+    }
+    bloodframeActive_ = false;
+    fgMultiplier_ = 0;
+    fgDiag_.clear();
+    fgDiagRefreshed_ = false;
+}
+
+void Renderer::updateInfo() {
+    state_->setInfo(buildInfo());
+}
+
 std::string Renderer::buildInfo() const {
     const uint32_t api = deviceProps_.apiVersion;
     std::string info(deviceProps_.deviceName);
@@ -1421,12 +1907,26 @@ std::string Renderer::buildInfo() const {
     info += std::to_string(static_cast<int>(refreshRate_ + 0.5f));
     info += "Hz | FG x";
     info += std::to_string(clampMultiplier(state_->multiplier.load()));
+    info += "\nDriver: ";
+    info += driverLabel_;
+    if (!driverWarning_.empty()) {
+        info += " (fallback: ";
+        info += driverWarning_.substr(0, 110);
+        info += ")";
+    }
+    info += "\nFG: ";
+    info += fgStatus_;
+    if (!fgDiag_.empty()) {
+        info += "\n";
+        info += fgDiag_.substr(0, 260);
+    }
     return info;
 }
 
 void Renderer::cleanup() {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
+        stopBloodframe();
         if (sampler_ != VK_NULL_HANDLE) {
             vkDestroySampler(device_, sampler_, nullptr);
         }

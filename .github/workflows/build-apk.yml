@@ -16,6 +16,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Checkout Bloodframe submodule
+        run: |
+          git submodule update --init app/src/main/cpp/thirdparty/bloodframe
+          git -C app/src/main/cpp/thirdparty/bloodframe submodule update --init -- thirdparty/pe-parse thirdparty/volk
+
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -25,11 +30,39 @@ jobs:
         with:
           packages: platform-tools
 
-      - name: Install SDK, NDK, CMake and glslang
+      - name: Install SDK, NDK, CMake and tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y glslang-tools
+          sudo apt-get install -y glslang-tools ninja-build cmake
           sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Build Bloodframe and adrenotools hooks
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_HOME:-${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/27.2.12479018}"
+          test -f "$NDK/build/cmake/android.toolchain.cmake"
+          ./app/src/main/cpp/thirdparty/bloodframe/build-android.sh \
+            --ndk "$NDK" --out "$PWD/build-bloodframe" --build-dir "$PWD/build-bloodframe/tree" --jobs 4
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp build-bloodframe/lib/libbloodframe.so app/src/main/jniLibs/arm64-v8a/libbloodframe.so
+
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CXX="$TOOLCHAIN/aarch64-linux-android30-clang++"
+          CC="$TOOLCHAIN/aarch64-linux-android30-clang"
+          THIRD=app/src/main/cpp/thirdparty
+          INC="-I$THIRD/adrenotools -I$THIRD/adrenotools/include -I$THIRD/adrenotools/hook -I$THIRD/linkernsbypass"
+          OUT=app/src/main/jniLibs/arm64-v8a
+          "$CXX" -shared -fPIC -O2 -std=c++17 $INC \
+            "$THIRD/adrenotools/hook/hook_impl.cpp" \
+            "$THIRD/linkernsbypass/android_linker_ns.cpp" \
+            "$THIRD/linkernsbypass/elf_soname_patcher.cpp" \
+            -Wl,-soname,libhook_impl.so -Wl,-z,max-page-size=16384 \
+            -llog -ldl -static-libstdc++ -o "$OUT/libhook_impl.so"
+          "$CC" -shared -fPIC -O2 $INC \
+            "$THIRD/adrenotools/hook/main_hook.c" \
+            -Wl,-soname,libmain_hook.so -Wl,-z,global -Wl,-z,max-page-size=16384 \
+            -L"$OUT" -lhook_impl -o "$OUT/libmain_hook.so"
+          ls -l "$OUT"
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -51,8 +84,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk FaceShip-Probe-v0.1.0.apk
-          gh release view v0.1.0 >/dev/null 2>&1 || gh release create v0.1.0 \
-            --title "FaceShip Probe v0.1.0" \
-            --notes "Android Vulkan 1.3 proof-of-concept with native GPU motion frame generation (Off / 2x / 3x / 4x) and a live telemetry overlay. Stock Vulkan driver; no game data included."
-          gh release upload v0.1.0 FaceShip-Probe-v0.1.0.apk --clobber
+          cp app/build/outputs/apk/debug/app-debug.apk FaceShip-Probe-v0.2.0.apk
+          gh release view v0.2.0 >/dev/null 2>&1 || gh release create v0.2.0 \
+            --title "FaceShip Probe v0.2.0" \
+            --notes "Vulkan 1.3 probe with real Bloodframe frame generation (bundled MAKO-FG V1.24 model + optional user-imported Lossless.dll), built-in fallback, bundled Turnip Gen8 V39-patched driver via adrenotools, and stock-driver fallback. No game data or Lossless.dll is bundled."
+          gh release upload v0.2.0 FaceShip-Probe-v0.2.0.apk --clobber
