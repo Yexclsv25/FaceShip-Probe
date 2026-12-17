@@ -1,0 +1,15 @@
+.gradle/
+.idea/
+local.properties
+build/
+app/build/
+*.apk
+*.aab
+*.rvz
+*.wia
+*.wbfs
+*.iso
+*.z64
+*.n64
+*.keystore
+*.jks
