@@ -194,10 +194,9 @@ void Renderer::createInstanceAndSurface() {
     if (gipa_ == nullptr) {
         throw std::runtime_error("Vulkan loader unavailable: " + loaded.error);
     }
-    const VkResult volkResult = volkInitializeCustom(gipa_);
-    if (volkResult != VK_SUCCESS) {
-        throw std::runtime_error("volkInitializeCustom failed (" +
-                                 std::to_string(static_cast<int>(volkResult)) + ")");
+    volkInitializeCustom(gipa_);
+    if (vkCreateInstance == nullptr) {
+        throw std::runtime_error("Vulkan loader has no global entry points");
     }
     driverLabel_ = loaded.label;
     driverWarning_ = loaded.usingCustom ? std::string() : loaded.error;

@@ -10,7 +10,6 @@
         android:icon="@drawable/ic_launcher"
         android:theme="@style/AppTheme"
         android:hardwareAccelerated="true"
-        android:extractNativeLibs="true"
         android:supportsRtl="true">
         <activity
             android:name=".MainActivity"
